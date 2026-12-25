@@ -8,48 +8,128 @@
   body{margin:0;background:#14121f;color:#fff;font-family:system-ui,sans-serif;text-align:center}
   main{max-width:420px;margin:0 auto;padding:24px 16px}
   video{width:100%;border-radius:16px;background:#000}
-  button{width:100%;padding:18px;margin-top:12px;border:0;border-radius:14px;font-size:1.2rem;font-weight:700;background:#ffd400;color:#14121f}
+  input,button{box-sizing:border-box;width:100%;padding:18px;margin-top:12px;border:0;border-radius:14px;font-size:1.1rem}
+  button{font-weight:700;background:#ffd400;color:#14121f}
   button.alt{background:#2d2a40;color:#fff}
   .hide{display:none}
-  /* De Spotify-speler draait achter een dichte laag, zodat niemand titel of hoes ziet */
-  #box{position:fixed;left:0;bottom:0;width:300px;height:80px;overflow:hidden;z-index:1}
-  #cover{position:fixed;left:0;bottom:0;width:300px;height:80px;background:#14121f;z-index:2}
   #status{font-size:1.3rem;min-height:2em}
+  code{word-break:break-all;color:#ffd400}
 </style>
 </head>
 <body>
 <main>
   <h1>Vlaamse Hitster</h1>
-  <p id="status">Even laden…</p>
-  <video id="video" class="hide" playsinline muted></video>
-  <button id="scan" disabled>Scan een kaart</button>
-  <button id="play" class="alt hide">Afspelen / pauze</button>
-  <button id="again" class="alt hide">Opnieuw vanaf het begin</button>
+  <p id="status"></p>
+
+  <section id="setup" class="hide">
+    <p>Redirect URI voor Spotify:<br><code id="uri"></code></p>
+    <input id="clientId" placeholder="Plak hier je Client ID" autocomplete="off">
+    <button id="login">Verbind met Spotify</button>
+  </section>
+
+  <section id="game" class="hide">
+    <video id="video" class="hide" playsinline muted></video>
+    <button id="scan">Scan een kaart</button>
+    <button id="toggle" class="alt hide">Pauze</button>
+    <button id="again" class="alt hide">Opnieuw vanaf het begin</button>
+    <button id="logout" class="alt">Uitloggen</button>
+  </section>
 </main>
-<div id="box"><div id="embed"></div></div>
-<div id="cover"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script>
 const $ = id => document.getElementById(id);
+const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
+const store = localStorage;
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', {willReadFrequently: true});
-let controller, stream, playing = false, timer;
+let stream, currentTrack, deviceId, paused = false;
 
-window.onSpotifyIframeApiReady = api => {
-  api.createController($('embed'),
-    {uri: 'spotify:track:1AvAl5fj5mhoLHVo0to1xr', width: 300, height: 80},
-    c => {
-      controller = c;
-      c.addListener('playback_update', e => {
-        playing = !e.data.isPaused;
-        if (playing) { clearTimeout(timer); $('status').textContent = '🎵 Muziek speelt'; }
-      });
-      $('scan').disabled = false;
-      $('status').textContent = 'Klaar om te scannen';
-    });
+const say = text => $('status').textContent = text;
+
+/* ---------- Inloggen (PKCE, geen geheime sleutel nodig) ---------- */
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function login() {
+  const clientId = $('clientId').value.trim();
+  if (!clientId) return say('Vul eerst je Client ID in');
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  store.setItem('clientId', clientId);
+  store.setItem('verifier', verifier);
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: clientId, response_type: 'code', redirect_uri: redirectUri,
+    scope: 'user-modify-playback-state user-read-playback-state',
+    code_challenge_method: 'S256', code_challenge: challenge
+  });
+}
+
+async function getToken(params) {
+  const res = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({client_id: store.getItem('clientId'), ...params})
+  });
+  if (!res.ok) throw new Error('login');
+  const data = await res.json();
+  store.setItem('access', data.access_token);
+  store.setItem('expires', Date.now() + (data.expires_in - 60) * 1000);
+  if (data.refresh_token) store.setItem('refresh', data.refresh_token);
+}
+
+async function api(method, path, body) {
+  if (Date.now() > Number(store.getItem('expires')))
+    await getToken({grant_type: 'refresh_token', refresh_token: store.getItem('refresh')});
+  return fetch('https://api.spotify.com/v1' + path, {
+    method,
+    headers: {Authorization: 'Bearer ' + store.getItem('access'), 'Content-Type': 'application/json'},
+    body: body && JSON.stringify(body)
+  });
+}
+
+/* ---------- Afspelen via de Spotify-app ---------- */
+async function findDevice() {
+  const res = await api('GET', '/me/player/devices');
+  if (!res.ok) throw new Error('Spotify weigert (fout ' + res.status + ')');
+  const list = (await res.json()).devices.filter(d => !d.is_restricted);
+  const best = list.find(d => d.is_active) || list.find(d => d.type === 'Smartphone') || list[0];
+  if (!best) throw new Error('Open de Spotify-app, speel even iets af en kom terug');
+  return best;
+}
+
+async function play(trackId) {
+  try {
+    const device = await findDevice();
+    deviceId = device.id;
+    const res = await api('PUT', '/me/player/play?device_id=' + encodeURIComponent(deviceId),
+      {uris: ['spotify:track:' + trackId], position_ms: 0});
+    if (!res.ok) throw new Error('Afspelen lukt niet (fout ' + res.status + ')');
+    paused = false;
+    $('toggle').textContent = 'Pauze';
+    say('🎵 Speelt op ' + device.name);
+  } catch (err) {
+    say(err.message === 'login' ? 'Log even uit en opnieuw in' : err.message);
+  }
+}
+
+async function pause() {
+  if (!deviceId) return;
+  await api('PUT', '/me/player/pause?device_id=' + encodeURIComponent(deviceId));
+}
+
+$('toggle').onclick = async () => {
+  if (paused) {
+    await api('PUT', '/me/player/play?device_id=' + encodeURIComponent(deviceId));
+  } else {
+    await pause();
+  }
+  paused = !paused;
+  $('toggle').textContent = paused ? 'Verder spelen' : 'Pauze';
 };
+$('again').onclick = () => play(currentTrack);
 
+/* ---------- Scannen ---------- */
 function stopCamera() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
@@ -57,19 +137,18 @@ function stopCamera() {
 }
 
 $('scan').onclick = async () => {
-  controller.pause();
+  pause().catch(() => {});
   stopCamera();
   try {
     stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
   } catch (err) {
-    $('status').textContent = 'Geen toegang tot de camera';
-    return;
+    return say('Geen toegang tot de camera');
   }
   const v = $('video');
   v.srcObject = stream;
   v.classList.remove('hide');
   await v.play();
-  $('status').textContent = 'Richt op de QR-code';
+  say('Richt op de QR-code');
   tick();
 };
 
@@ -83,25 +162,44 @@ function tick() {
     const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const code = jsQR(img.data, img.width, img.height);
     const match = code && code.data.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/);
-    if (match) return start(match[1]);
+    if (match) {
+      stopCamera();
+      currentTrack = match[1];
+      $('toggle').classList.remove('hide');
+      $('again').classList.remove('hide');
+      say('Kaart gescand…');
+      return play(currentTrack);
+    }
   }
   requestAnimationFrame(tick);
 }
 
-function start(id) {
-  stopCamera();
-  $('status').textContent = 'Kaart gescand…';
-  $('play').classList.remove('hide');
-  $('again').classList.remove('hide');
-  controller.loadUri('spotify:track:' + id);
-  setTimeout(() => controller.play(), 800);
-  clearTimeout(timer);
-  timer = setTimeout(() => { if (!playing) $('status').textContent = 'Tik op Afspelen'; }, 4000);
-}
+/* ---------- Start ---------- */
+$('login').onclick = login;
+$('logout').onclick = () => {
+  ['access', 'refresh', 'expires', 'verifier'].forEach(k => store.removeItem(k));
+  location.href = redirectUri;
+};
 
-$('play').onclick = () => controller.togglePlay();
-$('again').onclick = () => controller.restart();
+async function init() {
+  const code = new URLSearchParams(location.search).get('code');
+  if (code) {
+    history.replaceState(null, '', redirectUri);
+    try {
+      await getToken({grant_type: 'authorization_code', code, redirect_uri: redirectUri,
+        code_verifier: store.getItem('verifier')});
+    } catch (err) {
+      say('Inloggen mislukt, probeer opnieuw');
+    }
+  }
+  const loggedIn = !!store.getItem('refresh');
+  $('uri').textContent = redirectUri;
+  $('clientId').value = store.getItem('clientId') || '';
+  $('setup').classList.toggle('hide', loggedIn);
+  $('game').classList.toggle('hide', !loggedIn);
+  if (loggedIn) say('Klaar om te scannen');
+}
+init();
 </script>
-<script src="https://open.spotify.com/embed/iframe-api/v1" async></script>
 </body>
 </html>
