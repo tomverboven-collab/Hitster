@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vlaamse Hitster</title>
+<style>
+  body{margin:0;background:#14121f;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+  main{max-width:420px;margin:0 auto;padding:24px 16px}
+  video{width:100%;border-radius:16px;background:#000}
+  button{width:100%;padding:18px;margin-top:12px;border:0;border-radius:14px;font-size:1.2rem;font-weight:700;background:#ffd400;color:#14121f}
+  button.alt{background:#2d2a40;color:#fff}
+  .hide{display:none}
+  /* De Spotify-speler draait achter een dichte laag, zodat niemand titel of hoes ziet */
+  #box{position:fixed;left:0;bottom:0;width:300px;height:80px;overflow:hidden;z-index:1}
+  #cover{position:fixed;left:0;bottom:0;width:300px;height:80px;background:#14121f;z-index:2}
+  #status{font-size:1.3rem;min-height:2em}
+</style>
+</head>
+<body>
+<main>
+  <h1>Vlaamse Hitster</h1>
+  <p id="status">Even laden…</p>
+  <video id="video" class="hide" playsinline muted></video>
+  <button id="scan" disabled>Scan een kaart</button>
+  <button id="play" class="alt hide">Afspelen / pauze</button>
+  <button id="again" class="alt hide">Opnieuw vanaf het begin</button>
+</main>
+<div id="box"><div id="embed"></div></div>
+<div id="cover"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently: true});
+let controller, stream, playing = false, timer;
+
+window.onSpotifyIframeApiReady = api => {
+  api.createController($('embed'),
+    {uri: 'spotify:track:1AvAl5fj5mhoLHVo0to1xr', width: 300, height: 80},
+    c => {
+      controller = c;
+      c.addListener('playback_update', e => {
+        playing = !e.data.isPaused;
+        if (playing) { clearTimeout(timer); $('status').textContent = '🎵 Muziek speelt'; }
+      });
+      $('scan').disabled = false;
+      $('status').textContent = 'Klaar om te scannen';
+    });
+};
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').classList.add('hide');
+}
+
+$('scan').onclick = async () => {
+  controller.pause();
+  stopCamera();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
+  } catch (err) {
+    $('status').textContent = 'Geen toegang tot de camera';
+    return;
+  }
+  const v = $('video');
+  v.srcObject = stream;
+  v.classList.remove('hide');
+  await v.play();
+  $('status').textContent = 'Richt op de QR-code';
+  tick();
+};
+
+function tick() {
+  if (!stream) return;
+  const v = $('video');
+  if (v.videoWidth) {
+    canvas.width = v.videoWidth;
+    canvas.height = v.videoHeight;
+    ctx.drawImage(v, 0, 0);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = jsQR(img.data, img.width, img.height);
+    const match = code && code.data.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/);
+    if (match) return start(match[1]);
+  }
+  requestAnimationFrame(tick);
+}
+
+function start(id) {
+  stopCamera();
+  $('status').textContent = 'Kaart gescand…';
+  $('play').classList.remove('hide');
+  $('again').classList.remove('hide');
+  controller.loadUri('spotify:track:' + id);
+  setTimeout(() => controller.play(), 800);
+  clearTimeout(timer);
+  timer = setTimeout(() => { if (!playing) $('status').textContent = 'Tik op Afspelen'; }, 4000);
+}
+
+$('play').onclick = () => controller.togglePlay();
+$('again').onclick = () => controller.restart();
+</script>
+<script src="https://open.spotify.com/embed/iframe-api/v1" async></script>
+</body>
+</html>
