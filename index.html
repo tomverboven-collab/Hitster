@@ -32,6 +32,7 @@
     <button id="scan">Scan een kaart</button>
     <button id="toggle" class="alt hide">Pauze</button>
     <button id="again" class="alt hide">Opnieuw vanaf het begin</button>
+    <button id="open" class="alt hide">Open Spotify</button>
     <button id="logout" class="alt">Uitloggen</button>
   </section>
 </main>
@@ -43,9 +44,18 @@ const redirectUri = location.origin + location.pathname.replace(/index\.html$/, 
 const store = localStorage;
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', {willReadFrequently: true});
-let stream, currentTrack, deviceId, paused = false;
+let stream, currentTrack, deviceId, paused = false, scanRun = 0, wakeLock, refreshing;
 
 const say = text => $('status').textContent = text;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+/* Geen enkel verzoek mag eindeloos blijven hangen */
+async function request(url, options) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 8000);
+  try { return await fetch(url, {...options, signal: stop.signal}); }
+  catch (err) { throw new Error('Geen verbinding, probeer opnieuw'); }
+  finally { clearTimeout(timer); }
+}
 
 /* ---------- Inloggen (PKCE, geen geheime sleutel nodig) ---------- */
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -66,7 +76,7 @@ async function login() {
 }
 
 async function getToken(params) {
-  const res = await fetch('https://accounts.spotify.com/api/token', {
+  const res = await request('https://accounts.spotify.com/api/token', {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: new URLSearchParams({client_id: store.getItem('clientId'), ...params})
@@ -78,14 +88,23 @@ async function getToken(params) {
   if (data.refresh_token) store.setItem('refresh', data.refresh_token);
 }
 
+/* Nooit twee keer tegelijk vernieuwen: dan maakt Spotify de login ongeldig */
+function refresh() {
+  refreshing = refreshing || getToken({grant_type: 'refresh_token', refresh_token: store.getItem('refresh')})
+    .finally(() => refreshing = null);
+  return refreshing;
+}
+
 async function api(method, path, body) {
-  if (Date.now() > Number(store.getItem('expires')))
-    await getToken({grant_type: 'refresh_token', refresh_token: store.getItem('refresh')});
-  return fetch('https://api.spotify.com/v1' + path, {
+  if (Date.now() > Number(store.getItem('expires'))) await refresh();
+  const send = () => request('https://api.spotify.com/v1' + path, {
     method,
     headers: {Authorization: 'Bearer ' + store.getItem('access'), 'Content-Type': 'application/json'},
     body: body && JSON.stringify(body)
   });
+  let res = await send();
+  if (res.status === 401) { await refresh(); res = await send(); }
+  return res;
 }
 
 /* ---------- Afspelen via de Spotify-app ---------- */
@@ -100,17 +119,31 @@ async function findDevice() {
 
 async function play(trackId) {
   try {
+    $('open').classList.add('hide');
     const device = await findDevice();
     deviceId = device.id;
-    const res = await api('PUT', '/me/player/play?device_id=' + encodeURIComponent(deviceId),
+    const target = '?device_id=' + encodeURIComponent(deviceId);
+    const start = () => api('PUT', '/me/player/play' + target,
       {uris: ['spotify:track:' + trackId], position_ms: 0});
+    let res = await start();
+    if (!res.ok) {
+      /* Spotify was ingedommeld: toestel wakker maken en nog eens proberen */
+      await api('PUT', '/me/player', {device_ids: [deviceId], play: false});
+      await wait(1500);
+      res = await start();
+    }
     if (!res.ok) throw new Error('Afspelen lukt niet (fout ' + res.status + ')');
     paused = false;
     $('toggle').textContent = 'Pauze';
     say('🎵 Speelt op ' + device.name);
   } catch (err) {
-    say(err.message === 'login' ? 'Log even uit en opnieuw in' : err.message);
+    fail(err);
   }
+}
+
+function fail(err) {
+  say(err.message === 'login' ? 'Log even uit en opnieuw in' : err.message);
+  $('open').classList.remove('hide');
 }
 
 async function pause() {
@@ -119,46 +152,60 @@ async function pause() {
 }
 
 $('toggle').onclick = async () => {
-  if (paused) {
-    await api('PUT', '/me/player/play?device_id=' + encodeURIComponent(deviceId));
-  } else {
-    await pause();
-  }
-  paused = !paused;
-  $('toggle').textContent = paused ? 'Verder spelen' : 'Pauze';
+  try {
+    if (paused) await api('PUT', '/me/player/play?device_id=' + encodeURIComponent(deviceId));
+    else await pause();
+    paused = !paused;
+    $('toggle').textContent = paused ? 'Verder spelen' : 'Pauze';
+  } catch (err) { fail(err); }
 };
 $('again').onclick = () => play(currentTrack);
+$('open').onclick = () => location.href = 'spotify:';
 
 /* ---------- Scannen ---------- */
 function stopCamera() {
+  scanRun++;
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
+  $('video').srcObject = null;
   $('video').classList.add('hide');
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {}
 }
 
 $('scan').onclick = async () => {
   pause().catch(() => {});
   stopCamera();
+  keepAwake();
+  const run = scanRun;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
+    const cam = await navigator.mediaDevices.getUserMedia(
+      {video: {facingMode: 'environment', width: {ideal: 1280}}});
+    if (run !== scanRun) return cam.getTracks().forEach(t => t.stop());
+    stream = cam;
+    const v = $('video');
+    v.srcObject = cam;
+    v.classList.remove('hide');
+    await v.play();
   } catch (err) {
-    return say('Geen toegang tot de camera');
+    stopCamera();
+    return say('Camera start niet, tik nog eens op Scan');
   }
-  const v = $('video');
-  v.srcObject = stream;
-  v.classList.remove('hide');
-  await v.play();
   say('Richt op de QR-code');
-  tick();
+  tick(run);
 };
 
-function tick() {
-  if (!stream) return;
+/* Kleiner beeld en ongeveer 8 keer per seconde: veel lichter voor de gsm */
+function tick(run) {
+  if (run !== scanRun || !stream) return;
   const v = $('video');
   if (v.videoWidth) {
-    canvas.width = v.videoWidth;
-    canvas.height = v.videoHeight;
-    ctx.drawImage(v, 0, 0);
+    const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+    canvas.width = Math.round(v.videoWidth * scale);
+    canvas.height = Math.round(v.videoHeight * scale);
+    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
     const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const code = jsQR(img.data, img.width, img.height);
     const match = code && code.data.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/);
@@ -171,8 +218,16 @@ function tick() {
       return play(currentTrack);
     }
   }
-  requestAnimationFrame(tick);
+  setTimeout(() => tick(run), 120);
 }
+
+/* Gsm vergrendeld of andere app geopend: camera netjes afsluiten */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
+  if (stream) { stopCamera(); say('Tik op Scan om verder te gaan'); }
+});
+window.addEventListener('unhandledrejection', e => say('Fout: ' + e.reason.message));
+window.addEventListener('error', e => say('Fout: ' + e.message));
 
 /* ---------- Start ---------- */
 $('login').onclick = login;
