@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vlaamse Hitster - zonder login</title>
+<style>
+  body{margin:0;background:#14121f;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+  main{max-width:420px;margin:0 auto;padding:24px 16px}
+  video{width:100%;border-radius:16px;background:#000}
+  input,button{box-sizing:border-box;width:100%;padding:18px;margin-top:12px;border:0;border-radius:14px;font-size:1.1rem}
+  button{font-weight:700;background:#ffd400;color:#14121f}
+  button.alt{background:#2d2a40;color:#fff}
+  .hide{display:none}
+  #status{font-size:1.3rem;min-height:2em}
+  code{word-break:break-all;color:#ffd400}
+  button:disabled{opacity:.5}
+  #box{position:relative;height:152px;overflow:hidden}
+  #cover{position:absolute;inset:0;background:#2d2a40;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:2rem;z-index:2}
+</style>
+</head>
+<body>
+<main>
+  <h1>Vlaamse Hitster</h1>
+  <p id="status">Speler laden…</p>
+  <video id="video" class="hide" playsinline muted></video>
+  <div id="box" class="hide"><div id="cover">🎵 ???</div><div id="embed"></div></div>
+  <button id="toggle" class="hide">Speel / pauze</button>
+  <button id="again" class="alt hide">Opnieuw vanaf het begin</button>
+  <button id="reveal" class="alt hide">Geen geluid? Toon de speler (let op: titel zichtbaar)</button>
+  <button id="scan" disabled>Scan een kaart</button>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently: true});
+let stream, ctrl, api, scanRun = 0, wakeLock;
+const say = text => $('status').textContent = text;
+
+/* ---------- Ingebouwde Spotify-speler, verborgen achter een afdekking ---------- */
+window.onSpotifyIframeApiReady = IFrameAPI => {
+  api = IFrameAPI;
+  $('scan').disabled = false;
+  say('Klaar om te scannen');
+};
+
+function load(id) {
+  const uri = 'spotify:track:' + id;
+  $('cover').classList.remove('hide');
+  ['box', 'toggle', 'again', 'reveal'].forEach(i => $(i).classList.remove('hide'));
+  say('Kaart gescand, tik op Speel als je niets hoort');
+  if (ctrl) { ctrl.loadUri(uri); setTimeout(() => ctrl && ctrl.play(), 800); return; }
+  api.createController($('embed'), {uri, width: '100%', height: 152}, c => {
+    ctrl = c;
+    c.addListener('ready', () => c.play());
+  });
+}
+
+$('toggle').onclick = () => ctrl && ctrl.togglePlay();
+$('again').onclick = () => ctrl && ctrl.restart();
+$('reveal').onclick = () => $('cover').classList.add('hide');
+
+/* ---------- Scannen ---------- */
+function stopCamera() {
+  scanRun++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').srcObject = null;
+  $('video').classList.add('hide');
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {}
+}
+
+$('scan').onclick = async () => {
+  if (ctrl) ctrl.pause();
+  stopCamera();
+  keepAwake();
+  const run = scanRun;
+  try {
+    const cam = await navigator.mediaDevices.getUserMedia(
+      {video: {facingMode: 'environment', width: {ideal: 1280}}});
+    if (run !== scanRun) return cam.getTracks().forEach(t => t.stop());
+    stream = cam;
+    const v = $('video');
+    v.srcObject = cam;
+    v.classList.remove('hide');
+    await v.play();
+  } catch (err) {
+    stopCamera();
+    return say('Camera start niet, tik nog eens op Scan');
+  }
+  say('Richt op de QR-code');
+  tick(run);
+};
+
+/* Kleiner beeld en ongeveer 8 keer per seconde: veel lichter voor de gsm */
+function tick(run) {
+  if (run !== scanRun || !stream) return;
+  const v = $('video');
+  if (v.videoWidth) {
+    const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+    canvas.width = Math.round(v.videoWidth * scale);
+    canvas.height = Math.round(v.videoHeight * scale);
+    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = jsQR(img.data, img.width, img.height);
+    const match = code && code.data.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/);
+    if (match) {
+      stopCamera();
+      return load(match[1]);
+    }
+  }
+  setTimeout(() => tick(run), 120);
+}
+
+/* Gsm vergrendeld of andere app geopend: camera netjes afsluiten */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
+  if (stream) { stopCamera(); say('Tik op Scan om verder te gaan'); }
+});
+setTimeout(() => { if (!api) say('Speler laadt niet: controleer je internet en herlaad'); }, 10000);
+</script>
+<script src="https://open.spotify.com/embed/iframe-api/v1" async></script>
+</body>
+</html>
